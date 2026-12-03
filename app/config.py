@@ -20,9 +20,20 @@ class Settings(BaseSettings):
     # ---- Login individual (JWT) ----
     jwt_secret: str = Field(min_length=32)  # obrigatória; gere com secrets.token_urlsafe(48)
     jwt_expira_minutos: int = Field(480, ge=5, le=60 * 24 * 7)   # 8 h = um dia de trabalho
-    permitir_api_key: bool = True           # aceita X-API-Key no painel (scripts/legado). Em produção: false
+    permitir_api_key: bool = False          # modo legado deve permanecer desligado em produção
     login_max_tentativas: int = Field(5, ge=1)      # falhas seguidas até bloquear a conta
     login_bloqueio_minutos: int = Field(15, ge=1)
+
+    # ---- Convites e recuperação de senha ----
+    app_public_url: str = "http://localhost:3000"
+    smtp_host: str | None = None
+    smtp_port: int = Field(587, ge=1, le=65535)
+    smtp_user: str | None = None
+    smtp_password: str | None = None
+    smtp_from: str | None = None
+    smtp_starttls: bool = True
+    convite_expira_horas: int = Field(24, ge=1, le=168)
+    redefinicao_expira_minutos: int = Field(60, ge=5, le=240)
 
     # ---- Proteção do formulário público e do login ----
     rl_login_por_minuto: int = Field(10, ge=1)      # por IP: /auth/login e /auth/senha

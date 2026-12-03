@@ -65,12 +65,14 @@ class LeadAtualizar(BaseModel):
     valor_estimado: Dinheiro | None = Field(None, ge=0, max_digits=12, decimal_places=2)
     valor_fechado: Dinheiro | None = Field(None, ge=0, max_digits=12, decimal_places=2)
     motivo_perda: str | None = Field(None, max_length=255)
+    justificativa_transferencia: str | None = Field(None, max_length=500)
 
 
 class MoverEtapa(BaseModel):
     etapa_id: int = Field(gt=0)
     valor_fechado: Dinheiro | None = Field(None, ge=0, max_digits=12, decimal_places=2)
     motivo_perda: str | None = Field(None, max_length=255)
+    justificativa: str | None = Field(None, max_length=500)
 
 
 # ---------- Contatos ----------
@@ -94,9 +96,10 @@ class ContatoAtualizar(BaseModel):
 class InteracaoIn(BaseModel):
     tipo: Literal["email", "telefone", "whatsapp", "reuniao", "nota"]
     direcao: Literal["entrada", "saida"] = "saida"
-    resumo: str | None = Field(None, max_length=10000)
+    resumo: str = Field(min_length=1, max_length=10000)
     proximo_contato_em: datetime | None = Field(None, description="Agenda o próximo follow-up")
-    ocorrido_em: datetime | None = Field(None, description="Padrão: agora (horário do banco)")
+    ocorrido_em: datetime | None = Field(None, description="Somente administrador pode registrar data retroativa, com justificativa")
+    justificativa_ocorrido_em: str | None = Field(None, max_length=500)
 
 
 # ---------- Cadastros de apoio ----------
@@ -113,12 +116,14 @@ class CadastroAtualizar(BaseModel):
 class UsuarioIn(BaseModel):
     nome: str = Field(min_length=2, max_length=150)
     email: EmailStr
+    papel: Literal["admin", "coordenador", "marketing", "atendente"] = "atendente"
     ativo: bool = True
 
 
 class UsuarioAtualizar(BaseModel):
     nome: str | None = Field(None, min_length=2, max_length=150)
     email: EmailStr | None = None
+    papel: Literal["admin", "coordenador", "marketing", "atendente"] | None = None
     ativo: bool | None = None
 
 

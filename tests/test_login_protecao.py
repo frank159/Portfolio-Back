@@ -87,3 +87,15 @@ def test_ip_cliente():
     assert ip_cliente("10.0.0.1", "9.9.9.9, 1.2.3.4, 5.6.7.8", 2) == "1.2.3.4"
     assert ip_cliente("10.0.0.1", None, 1) == "10.0.0.1"
     assert ip_cliente(None, None, 0) == "desconhecido"
+
+
+def test_assinaturas_basicas_de_arquivos():
+    from app.files import _conteudo_compativel
+
+    assert _conteudo_compativel("pdf", b"%PDF-1.7\n")
+    assert _conteudo_compativel("jpg", b"\xff\xd8\xff\xe0")
+    assert _conteudo_compativel("png", b"\x89PNG\r\n\x1a\n")
+    assert _conteudo_compativel("docx", b"PK\x03\x04payload")
+    assert _conteudo_compativel("txt", b"Texto simples")
+    assert not _conteudo_compativel("pdf", b"MZ\x00\x00executavel")
+    assert not _conteudo_compativel("png", b"<script>alert(1)</script>")

@@ -1,91 +1,96 @@
 from datetime import datetime
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy import text
 from sqlalchemy.engine import Connection
 
+from ..auditoria import registrar
 from ..db import get_conn
+from ..permissoes import exigir_acesso_lead, exigir_uma_das, exigir_permissao
 from ..schemas import InteracaoIn
-from ..security import exigir_login, usuario_atual
-from ..utils import todas
+from ..security import Sessao, usuario_atual
+from ..services import recalcular_primeira_resposta
+from ..utils import todas, uma
 
-router = APIRouter(tags=["Interações e agenda"], dependencies=[Depends(exigir_login)])
+router = APIRouter(tags=["Interações e agenda"])
+
+
+def _checar_lead(conn: Connection, lead_id: int, sessao: Sessao) -> dict:
+    lead = uma(conn.execute(text("SELECT id, responsavel_id FROM leads WHERE id = :i"), {"i": lead_id}))
+    if not lead: raise HTTPException(404, "Lead não encontrado.")
+    exigir_acesso_lead(sessao, lead["responsavel_id"])
+    return lead
 
 
 @router.get("/leads/{lead_id}/interacoes", summary="Linha do tempo de interações do lead")
-def listar(lead_id: int, conn: Connection = Depends(get_conn)):
-    if not conn.execute(text("SELECT 1 FROM leads WHERE id = :i"), {"i": lead_id}).first():
-        raise HTTPException(404, "Lead não encontrado.")
-    return todas(conn.execute(text(
-        """SELECT i.id, i.tipo, i.direcao, i.resumo, i.proximo_contato_em, i.ocorrido_em,
-                  i.usuario_id, u.nome AS usuario
-           FROM interacoes i LEFT JOIN usuarios u ON u.id = i.usuario_id
+def listar(lead_id: int, sessao: Sessao = Depends(exigir_uma_das("interactions:read_all", "interactions:read_assigned")),
+           conn: Connection = Depends(get_conn)):
+    _checar_lead(conn, lead_id, sessao)
+    return todas(conn.execute(text("""SELECT i.id, i.tipo, i.direcao, i.resumo, i.proximo_contato_em, i.ocorrido_em,
+                  i.usuario_id, u.nome AS usuario FROM interacoes i LEFT JOIN usuarios u ON u.id = i.usuario_id
            WHERE i.lead_id = :i ORDER BY i.ocorrido_em DESC, i.id DESC"""), {"i": lead_id}))
 
 
-@router.post("/leads/{lead_id}/interacoes", status_code=201,
-             summary="Registrar interação (e-mail, ligação, WhatsApp, reunião ou nota)")
-def criar(
-    lead_id: int,
-    dados: InteracaoIn,
-    usuario_id: int | None = Depends(usuario_atual),
-    conn: Connection = Depends(get_conn),
-):
-    if not conn.execute(text("SELECT 1 FROM leads WHERE id = :i"), {"i": lead_id}).first():
-        raise HTTPException(404, "Lead não encontrado.")
-    # O trigger trg_primeira_resposta preenche leads.primeira_resposta_em
-    # quando a interação é de saída e não é uma nota.
-    res = conn.execute(
-        text("""INSERT INTO interacoes (lead_id, usuario_id, tipo, direcao, resumo, proximo_contato_em, ocorrido_em)
+@router.post("/leads/{lead_id}/interacoes", status_code=201, summary="Registrar interação")
+def criar(lead_id: int, dados: InteracaoIn,
+          sessao: Sessao = Depends(exigir_uma_das("interactions:create_all", "interactions:create_assigned")),
+          usuario_id: int | None = Depends(usuario_atual), conn: Connection = Depends(get_conn)):
+    _checar_lead(conn, lead_id, sessao)
+    if dados.ocorrido_em is not None:
+        if sessao.papel != "admin":
+            raise HTTPException(403, "Somente um administrador pode registrar uma interação com data/hora retroativa.")
+        if not (dados.justificativa_ocorrido_em or "").strip():
+            raise HTTPException(422, "Informe a justificativa para registrar uma data/hora diferente do momento atual.")
+    direcao = "saida" if dados.tipo == "nota" else dados.direcao
+    res = conn.execute(text("""INSERT INTO interacoes (lead_id, usuario_id, tipo, direcao, resumo, proximo_contato_em, ocorrido_em)
                 VALUES (:lead_id, :usuario_id, :tipo, :direcao, :resumo, :proximo, COALESCE(:ocorrido, NOW()))"""),
-        {"lead_id": lead_id, "usuario_id": usuario_id, "tipo": dados.tipo, "direcao": dados.direcao,
-         "resumo": dados.resumo, "proximo": dados.proximo_contato_em, "ocorrido": dados.ocorrido_em},
-    )
+        {"lead_id": lead_id, "usuario_id": usuario_id, "tipo": dados.tipo, "direcao": direcao,
+         "resumo": dados.resumo, "proximo": dados.proximo_contato_em, "ocorrido": dados.ocorrido_em})
+    # A primeira resposta é a primeira saída real da equipe (notas internas não contam).
+    # Recalcular após inserir mantém o indicador correto mesmo em bancos sem trigger legado.
+    recalcular_primeira_resposta(conn, lead_id)
+    registrar(conn, sessao, acao="registrar_interacao", entidade="lead", entidade_id=lead_id,
+              depois={"interacao_id": res.lastrowid, "tipo": dados.tipo, "direcao": direcao,
+                      "proximo_contato_em": dados.proximo_contato_em,
+                      "data_historica_informada": dados.ocorrido_em is not None},
+              justificativa=dados.justificativa_ocorrido_em)
     return {"id": res.lastrowid}
 
 
 @router.delete("/interacoes/{interacao_id}", status_code=204, summary="Excluir interação")
-def excluir(interacao_id: int, conn: Connection = Depends(get_conn)):
-    row = conn.execute(text("SELECT lead_id FROM interacoes WHERE id = :i"), {"i": interacao_id}).first()
-    if not row:
-        raise HTTPException(404, "Interação não encontrada.")
-    lead_id = row[0]
+def excluir(interacao_id: int, sessao: Sessao = Depends(exigir_permissao("interactions:delete_all")),
+            conn: Connection = Depends(get_conn)):
+    row = uma(conn.execute(text("SELECT id, lead_id, usuario_id, tipo, direcao, resumo, proximo_contato_em, ocorrido_em FROM interacoes WHERE id = :i"), {"i": interacao_id}))
+    if not row: raise HTTPException(404, "Interação não encontrada.")
+    registrar(conn, sessao, acao="excluir_interacao", entidade="lead", entidade_id=row["lead_id"],
+              antes={k: row[k] for k in ("id", "usuario_id", "tipo", "direcao", "proximo_contato_em", "ocorrido_em")},
+              depois={"conteudo_da_interacao_removido": True})
     conn.execute(text("DELETE FROM interacoes WHERE id = :i"), {"i": interacao_id})
-    # recalcula a 1ª resposta (o trigger só trata inserções)
-    conn.execute(
-        text("""UPDATE leads SET primeira_resposta_em =
-                  (SELECT MIN(ocorrido_em) FROM interacoes
-                    WHERE lead_id = :l AND direcao = 'saida' AND tipo <> 'nota')
-                WHERE id = :l"""),
-        {"l": lead_id},
-    )
+    recalcular_primeira_resposta(conn, row["lead_id"])
     return Response(status_code=204)
 
 
-@router.get("/agenda", summary="Follow-ups pendentes (leads abertos com próximo contato agendado)")
-def agenda(
-    ate: datetime | None = None,
-    responsavel_id: int | None = None,
-    conn: Connection = Depends(get_conn),
-):
-    """Considera só a **última** interação de cada lead: é ela que define o próximo contato vigente.
-    Sem `ate`, devolve tudo o que já venceu até agora (atrasados + de hoje)."""
-    filtro = "AND l.responsavel_id = :resp" if responsavel_id is not None else ""
-    return todas(conn.execute(
-        text(f"""SELECT i.lead_id, i.proximo_contato_em, i.tipo AS ultima_interacao_tipo,
-                        c.nome_completo, c.telefone, c.email, e.nome AS etapa,
-                        u.nome AS responsavel
-                 FROM interacoes i
-                 JOIN leads l        ON l.id = i.lead_id
-                 JOIN contatos c     ON c.id = l.contato_id
-                 JOIN etapas_funil e ON e.id = l.etapa_id
-                 LEFT JOIN usuarios u ON u.id = l.responsavel_id
-                 WHERE e.tipo = 'aberto'
-                   AND i.proximo_contato_em IS NOT NULL
-                   AND i.proximo_contato_em <= COALESCE(:ate, NOW())
-                   {filtro}
+@router.get("/agenda", summary="Follow-ups pendentes e futuros de leads abertos")
+def agenda(de: datetime | None = None, ate: datetime | None = None, responsavel_id: int | None = None,
+           sessao: Sessao = Depends(exigir_uma_das("agenda:read_all", "agenda:read_assigned")),
+           conn: Connection = Depends(get_conn)):
+    """Retorna o próximo contato vigente de cada lead aberto. Sem datas, mostra atrasados e futuros."""
+    if sessao.papel == "atendente":
+        responsavel_id = sessao.usuario_id
+    filtros = []
+    params = {"resp": responsavel_id, "de": de, "ate": ate}
+    if responsavel_id is not None: filtros.append("AND l.responsavel_id = :resp")
+    if de is not None: filtros.append("AND i.proximo_contato_em >= :de")
+    if ate is not None: filtros.append("AND i.proximo_contato_em <= :ate")
+    return todas(conn.execute(text(f"""SELECT i.lead_id, i.proximo_contato_em, i.tipo AS ultima_interacao_tipo,
+                        c.nome_completo, c.telefone, c.email, e.nome AS etapa, l.responsavel_id, u.nome AS responsavel,
+                        CASE WHEN i.proximo_contato_em < NOW() THEN 'atrasado'
+                             WHEN DATE(i.proximo_contato_em) = CURDATE() THEN 'hoje' ELSE 'futuro' END AS situacao
+                 FROM interacoes i JOIN leads l ON l.id = i.lead_id JOIN contatos c ON c.id = l.contato_id
+                 JOIN etapas_funil e ON e.id = l.etapa_id LEFT JOIN usuarios u ON u.id = l.responsavel_id
+                 WHERE e.tipo = 'aberto' AND i.proximo_contato_em IS NOT NULL
                    AND i.id = (SELECT i2.id FROM interacoes i2 WHERE i2.lead_id = i.lead_id
                                ORDER BY i2.ocorrido_em DESC, i2.id DESC LIMIT 1)
-                 ORDER BY i.proximo_contato_em"""),
-        {"ate": ate, "resp": responsavel_id},
-    ))
+                   {' '.join(filtros)}
+                 ORDER BY CASE WHEN i.proximo_contato_em < NOW() THEN 0 ELSE 1 END,
+                          i.proximo_contato_em ASC"""), params))

@@ -18,7 +18,8 @@ def validar_referencias(conn: Connection, *, motivo_id=None, origem_id=None,
     checagens = [
         (motivo_id, "SELECT 1 FROM motivos_contato WHERE id = :i AND ativo = TRUE", "motivo_id inválido ou inativo."),
         (origem_id, "SELECT 1 FROM origens WHERE id = :i AND ativo = TRUE", "origem_id inválido ou inativo."),
-        (responsavel_id, "SELECT 1 FROM usuarios WHERE id = :i AND ativo = TRUE", "responsavel_id inválido ou inativo."),
+        # Marketing não é uma função de atendimento e não pode receber carteira de leads.
+        (responsavel_id, "SELECT 1 FROM usuarios WHERE id = :i AND ativo = TRUE AND senha_hash IS NOT NULL AND papel IN ('admin', 'coordenador', 'atendente')", "responsavel_id inválido, inativo, sem acesso ativado ou sem perfil de atendimento."),
         (sessao_id, "SELECT 1 FROM sessoes WHERE id = :i", "sessao_id inexistente."),
     ]
     for valor, sql, msg in checagens:
@@ -39,3 +40,24 @@ def registrar_lead(conn: Connection, *, nome: str, email: str, telefone: str, mo
          "origem": origem_id, "descricao": descricao, "sessao": sessao_id, "cons": consentimento},
     )
     return int(conn.execute(text("SELECT @p_lead_id")).scalar_one())
+
+
+
+def recalcular_primeira_resposta(conn: Connection, lead_id: int) -> None:
+    """Mantém o primeiro contato de saída real, ignorando notas internas.
+
+    O valor é derivado da linha do tempo para que inclusão/exclusão de interações
+    mantenha o indicador consistente mesmo sem depender de trigger legado.
+    """
+    conn.execute(
+        text("""UPDATE leads
+               SET primeira_resposta_em = (
+                   SELECT MIN(i.ocorrido_em)
+                   FROM interacoes i
+                   WHERE i.lead_id = :lead_id
+                     AND i.direcao = 'saida'
+                     AND i.tipo <> 'nota'
+               )
+               WHERE id = :lead_id"""),
+        {"lead_id": lead_id},
+    )

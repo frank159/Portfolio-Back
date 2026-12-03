@@ -34,9 +34,34 @@ def _extensao(nome: str) -> str:
     return ext
 
 
+def _conteudo_compativel(ext: str, cabecalho: bytes) -> bool:
+    """Valida assinatura básica do arquivo; não substitui antivírus/sandbox."""
+    if ext == "pdf": return cabecalho.startswith(b"%PDF-")
+    if ext in {"jpg", "jpeg"}: return cabecalho.startswith(b"\xff\xd8\xff")
+    if ext == "png": return cabecalho.startswith(b"\x89PNG\r\n\x1a\n")
+    if ext == "tif": return cabecalho.startswith((b"II*\x00", b"MM\x00*", b"II+\x00", b"MM\x00+"))
+    if ext == "psd": return cabecalho.startswith(b"8BPS")
+    if ext == "doc": return cabecalho.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")
+    if ext == "docx": return cabecalho.startswith(b"PK\x03\x04")
+    if ext == "ai": return cabecalho.startswith((b"%PDF-", b"%!PS-Adobe"))
+    if ext == "cdr": return len(cabecalho) >= 12 and cabecalho.startswith(b"RIFF") and cabecalho[8:12] == b"CDR"
+    if ext == "txt": return b"\x00" not in cabecalho
+    return False
+
+
+def validar_conteudo_upload(up: UploadFile, ext: str | None = None) -> None:
+    ext = ext or _extensao(up.filename or "")
+    posicao = up.file.tell()
+    cabecalho = up.file.read(16)
+    up.file.seek(posicao)
+    if not _conteudo_compativel(ext, cabecalho):
+        raise HTTPException(415, f"O conteúdo não corresponde a um arquivo .{ext} válido.")
+
+
 def salvar_upload(up: UploadFile) -> dict:
     s = get_settings()
     ext = _extensao(up.filename or "")
+    validar_conteudo_upload(up, ext)
     pasta = _base() / datetime.now().strftime("%Y/%m")
     pasta.mkdir(parents=True, exist_ok=True)
     destino = pasta / f"{uuid.uuid4().hex}.{ext}"
@@ -72,7 +97,7 @@ def salvar_varios(uploads: list[UploadFile], ja_existentes: int = 0) -> list[dic
     if ja_existentes + len(uploads) > limite:
         raise HTTPException(422, f"Máximo de {limite} arquivos por lead.")
     for u in uploads:
-        _extensao(u.filename)
+        validar_conteudo_upload(u)
     salvos: list[dict] = []
     try:
         for u in uploads:

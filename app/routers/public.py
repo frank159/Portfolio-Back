@@ -9,6 +9,7 @@ from sqlalchemy import text
 from sqlalchemy.engine import Connection
 
 from ..config import get_settings
+from ..auditoria import registrar
 from ..db import get_conn
 from ..files import registrar_arquivos, remover, salvar_varios
 from ..schemas import EventoIn, SessaoIn
@@ -101,6 +102,9 @@ def enviar_formulario(
             origem_id=origem_id, descricao=descricao, sessao_id=sessao_id, consentimento=consentimento,
         )
         registrar_arquivos(conn, lead_id, salvos)
+        registrar(conn, None, acao="captacao_publica", entidade="lead", entidade_id=lead_id,
+                  depois={"origem_id": origem_id, "motivo_id": motivo_id, "sessao_id": sessao_id,
+                          "arquivos": len(salvos)})
     except BaseException:
         remover([a["caminho"] for a in salvos])
         raise

@@ -9,7 +9,7 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 from .config import get_settings
 from .db import engine
 from .protecao import ProtecaoMiddleware
-from .routers import (arquivos, auth, cadastros, contatos, interacoes, investimentos, leads, public,
+from .routers import (arquivos, auditoria, auth, cadastros, contatos, interacoes, investimentos, leads, public,
                       relatorios)
 
 log = logging.getLogger("crm")
@@ -21,7 +21,7 @@ API do CRM de captação e rastreio de leads (banco `crm_leads`).
 * **/public/** — usado pelo site: sessões/UTM, eventos e envio do formulário (sem login, com limite por IP e captcha).
 * **/auth/login** — login individual: devolve um JWT.
 * **Demais rotas** — painel do CRM; exigem `Authorization: Bearer <token>`.
-  A chave única `X-API-Key` (com `X-Usuario-Id`) só funciona se `PERMITIR_API_KEY=true`.
+  A chave legada `X-API-Key` não concede permissões RBAC; o painel deve usar JWT individual.
 """
 
 app = FastAPI(
@@ -29,7 +29,8 @@ app = FastAPI(
     version="1.0.0",
     description=DESCRICAO,
     openapi_tags=[
-        {"name": "Autenticação", "description": "Login individual (JWT), troca de senha e encerramento de sessões."},
+        {"name": "Autenticação", "description": "Login individual (JWT), convites, ativação, recuperação e troca de senha."},
+        {"name": "Auditoria", "description": "Trilha rastreável de alterações e operações sensíveis."},
         {"name": "Público (site / formulário)", "description": "Chamado pelo site dos visitantes."},
         {"name": "Leads", "description": "Listagem, funil/kanban, detalhe, mudança de etapa."},
         {"name": "Contatos", "description": "A pessoa (um e-mail = um contato; vários leads)."},
@@ -67,7 +68,7 @@ async def _banco_indisponivel(request: Request, exc: OperationalError):
     return JSONResponse(status_code=503, content={"detail": "Banco de dados indisponível no momento."})
 
 
-for r in (auth.router, public.router, leads.router, contatos.router, interacoes.router, arquivos.router,
+for r in (auth.router, public.router, leads.router, contatos.router, interacoes.router, arquivos.router, auditoria.router,
           relatorios.router, investimentos.router, cadastros.motivos, cadastros.origens,
           cadastros.etapas, cadastros.usuarios):
     app.include_router(r)

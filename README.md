@@ -1,8 +1,7 @@
 # CRM Leads API
 
 API REST em **Python (FastAPI + SQLAlchemy)** para o banco MySQL `crm_leads` (captação e rastreio de leads).
-Ela usa o que o banco já faz: a procedure `sp_registrar_lead`, os triggers (histórico de etapas, `fechado_em`,
-primeira resposta) e as views de métricas. A API não reimplementa essas regras.
+A integração usa a procedure `sp_registrar_lead`, os triggers legados de histórico de etapas/`fechado_em` e as views de métricas. O indicador `primeira_resposta_em` é mantido pela própria API ao incluir/excluir interações de saída que não sejam notas; não depende de trigger externo.
 
 Documentação interativa (Swagger) gerada automaticamente: **`/docs`** e **`/redoc`**.
 
@@ -30,7 +29,7 @@ Abra http://localhost:8000/docs. Teste a conexão com `GET /saude`.
 | `ADMIN_API_KEY` | **sim** | Chave única do sistema (header `X-API-Key`). A API não sobe sem ela. |
 | `JWT_SECRET` | **sim** | Segredo (mín. 32 caracteres) que assina os tokens de login. A API não sobe sem ele. |
 | `JWT_EXPIRA_MINUTOS` | não | Validade do login. Padrão 480 (8 h). |
-| `PERMITIR_API_KEY` | não | `true` (padrão): o painel ainda aceita `X-API-Key`. Em produção, use `false`. |
+| `PERMITIR_API_KEY` | não | `false` (padrão). Se `true`, a chave assume o papel técnico `integracao`, sem permissões RBAC de negócio. Mantenha `false` em produção do painel. |
 | `LOGIN_MAX_TENTATIVAS` / `LOGIN_BLOQUEIO_MINUTOS` | não | Falhas seguidas até bloquear a conta (5) e por quanto tempo (15 min). |
 | `RL_LOGIN_POR_MINUTO` | não | Limite por IP no login. Padrão 10. |
 | `RL_PUBLIC_POR_MINUTO` | não | Limite por IP em `/public/*`, exceto o envio do formulário. Padrão 60. |
@@ -67,7 +66,7 @@ app/
   utils.py         # paginação, UPDATE parcial, telefone, LIKE seguro
   routers/         # auth, public, leads, contatos, interacoes, arquivos,
                    # relatorios, investimentos, cadastros
-migrations/        # SQL de evolução do banco (001_login_individual.sql)
+migrations/        # SQL de evolução do banco (001_login_individual.sql e 002_rbac_convites_auditoria.sql)
 tests/             # pytest
 ```
 
@@ -93,26 +92,36 @@ python -m app.cli definir-senha voce@empresa.com
 | Header | Onde | Para quê |
 |---|---|---|
 | `Authorization: Bearer <token>` | todas as rotas do painel | **Login individual.** O token vem de `POST /auth/login`. O operador é o dono do token. |
-| `X-API-Key` | todas as rotas do painel, só com `PERMITIR_API_KEY=true` | Chave única do sistema (scripts, transição). O operador vem de `X-Usuario-Id`. |
+| `X-API-Key` | somente se `PERMITIR_API_KEY=true` | Compatibilidade técnica legada. Assume o papel `integracao`, sem permissões RBAC sobre dados privados do CRM. Não usar para colaboradores nem para o dashboard. |
 | `X-Public-Key` | `/public/*`, só se `PUBLIC_API_KEY` estiver definida | Chave do site |
 
 Com login, `X-Usuario-Id` é **ignorado**: ninguém age em nome de outra pessoa.
 `/public/*`, `/auth/login` e `/saude` não pedem token.
 
 * O token (JWT, HS256) vale `JWT_EXPIRA_MINUTOS`. A cada requisição a API confere no banco se o usuário
-  continua ativo e se a `token_versao` bate. Desativar a pessoa, trocar a senha ou chamar
-  `POST /auth/encerrar-sessoes` derruba os tokens antigos na hora.
+  continua ativo e se a `token_versao` bate. Desativar a pessoa, trocar a senha, alterar e-mail/perfil ou chamar
+  `POST /auth/encerrar-sessoes` derruba os tokens antigos na hora; links de ativação/recuperação pendentes também são invalidados nas alterações de identidade/acesso.
 * Senhas ficam em `usuarios.senha_hash` (scrypt, com sal por usuário). Mínimo de 10 caracteres.
 * Após `LOGIN_MAX_TENTATIVAS` senhas erradas seguidas, a conta fica bloqueada por `LOGIN_BLOQUEIO_MINUTOS`.
   A mensagem de erro é a mesma para e-mail inexistente, senha errada e usuário inativo.
-* Quem tem `senha_hash` vazio não entra no painel (continua existindo como responsável de leads).
+* Quem ainda não definiu `senha_hash` não entra no painel nem pode ser selecionado como novo responsável. O seletor de responsáveis lista somente colaboradores ativos que já ativaram a conta.
 * **Nunca coloque `ADMIN_API_KEY` em JavaScript de navegador.** O token de login também deve ficar fora do alcance do
   JavaScript: o dashboard de exemplo (`crm-dashboard`) o guarda em cookie `httpOnly` e fala com a API por um servidor intermediário.
 
-### Por enquanto não há perfis de acesso
+### Perfis, permissões e inicialização
 
-Qualquer pessoa logada pode tudo (inclusive excluir contatos e editar usuários). Os perfis
-(administrador x atendente) são o próximo passo da lista do dashboard.
+A autorização é aplicada pela API com papéis `admin`, `coordenador`, `marketing` e `atendente`. Alterar o menu do dashboard não concede nem revoga permissão: o backend valida cada endpoint e, para atendentes, também restringe os registros à carteira atribuída.
+
+Após executar as migrações `001` e `002`, configure o primeiro administrador:
+
+```bash
+python -m app.cli bootstrap-admin admin@empresa.com
+```
+
+O comando solicita a senha sem mostrá-la no terminal e só funciona se a conta existir, estiver ativa e ainda não houver administrador ativo. `promover-admin` pode conceder o perfil a uma conta ativa que já tenha senha definida. A tabela de auditoria deve ter triggers ativos; a conta SQL da API deve possuir somente `SELECT` e `INSERT` nela.
+
+Mantenha `PERMITIR_API_KEY=false` em produção. Mesmo que a chave legada seja habilitada, ela não herda papel de administrador. Configure SMTP e `APP_PUBLIC_URL` para ativação/recuperação; o envio atual usa `BackgroundTasks` em memória e ainda não tem fila persistente nem garantia de entrega.
+
 
 ---
 
@@ -149,6 +158,9 @@ Erros vêm como `{"detail": "mensagem"}`.
 | GET | `/auth/eu` | Quem está logado |
 | POST | `/auth/senha` | `{"senha_atual","nova_senha"}`: troca a senha, derruba as outras sessões e devolve um token novo |
 | POST | `/auth/encerrar-sessoes` | Sai de todos os dispositivos (204) |
+| POST | `/auth/esqueci-senha` | Solicita e-mail de recuperação sem revelar existência da conta |
+| POST | `/auth/ativar` | Consome convite de uso único e define senha inicial |
+| POST | `/auth/redefinir-senha` | Consome link temporário e redefine senha |
 
 ### 5.1 Público (site)
 
@@ -216,12 +228,12 @@ Regras desta rota (fáceis de remover em `routers/leads.py` se não quiser):
 | Método | Rota | Descrição |
 |---|---|---|
 | GET | `/leads/{id}/interacoes` | Linha do tempo |
-| POST | `/leads/{id}/interacoes` | Registra `email|telefone|whatsapp|reuniao|nota`, `direcao` (`entrada|saida`), `resumo`, `proximo_contato_em` |
+| POST | `/leads/{id}/interacoes` | Registra `email|telefone|whatsapp|reuniao|nota`, `direcao` (`entrada|saida`), `resumo`, `proximo_contato_em`; `ocorrido_em` retroativo é reservado ao admin e exige `justificativa_ocorrido_em` |
 | DELETE | `/interacoes/{id}` | Exclui e recalcula `primeira_resposta_em` |
-| GET | `/agenda` | Follow-ups vencidos (leads **abertos** cuja **última** interação tem `proximo_contato_em` ≤ `ate`/agora). Filtro `responsavel_id` |
+| GET | `/agenda?de=&ate=&responsavel_id=` | Follow-ups atrasados, de hoje e futuros derivados de leads **abertos** cuja **última** interação tem `proximo_contato_em`. Sem filtro de data, retorna todas as datas; inclui `responsavel_id` e `responsavel`. Atendente fica limitado à própria carteira. |
 
-Uma interação de **saída** que não seja `nota` preenche `primeira_resposta_em` do lead (trigger).
-Isso alimenta `aguardando_resposta` e `horas_ate_1a_resposta`.
+Ao registrar uma interação de **saída** que não seja `nota`, a API recalcula `primeira_resposta_em` como a menor data/hora de saída real da linha do tempo. Notas e entradas não contam. Ao excluir uma interação, o indicador é recalculado novamente. Saída significa que a equipe iniciou o contato; entrada significa que o lead procurou a equipe. Uma `nota` é um registro interno e não conta como primeira resposta.
+Isso alimenta `aguardando_resposta` e `horas_ate_1a_resposta`. O endpoint de agenda também devolve `responsavel_id` para permitir a troca de responsável diretamente na tela de Atendimento.
 
 ### 5.5 Arquivos
 
@@ -253,7 +265,13 @@ Isso alimenta `aguardando_resposta` e `horas_ate_1a_resposta`.
 | PUT | `/investimentos` | Upsert `{"origem_id":1,"mes":"2026-11-15","valor":1500}`; o mês é normalizado para o dia 1 |
 | DELETE | `/investimentos/{origem_id}/{YYYY-MM-01}` | Exclui |
 
-### 5.8 Cadastros de apoio
+### 5.8 Auditoria
+
+| Método | Rota | Descrição |
+|---|---|---|
+| GET | `/auditoria` | Consulta filtrada de alterações, transferências, exclusões e ações sensíveis; admin/coordenador |
+
+### 5.9 Cadastros de apoio
 
 | Método | Rota | Descrição |
 |---|---|---|
@@ -331,7 +349,7 @@ await fetch(`${API}/public/leads`, { method: "POST", body: fd, headers: { "X-Cap
 |---|---|
 | `POST /public/leads`, `POST /leads` | `sp_registrar_lead`: reaproveita o contato pelo e-mail, cria o lead, grava o evento `formulario_envio`; `trg_lead_criado` abre o histórico |
 | `POST /leads/{id}/etapa` | `trg_lead_fechamento` ajusta `fechado_em`; `trg_lead_historico` grava a mudança, com `@usuario_id` |
-| `POST /leads/{id}/interacoes` | `trg_primeira_resposta` preenche `primeira_resposta_em` |
+| `POST/DELETE /leads/{id}/interacoes` | A própria API recalcula `primeira_resposta_em` a partir da linha do tempo; não depende de trigger externo para esse indicador |
 | `GET /relatorios/*` | Views `vw_*` |
 
 A API sempre redefine `@usuario_id` antes de mover uma etapa (até como `NULL`), porque o pool reaproveita conexões e
@@ -377,12 +395,17 @@ Pontos de atenção:
 * Em produção, use `PERMITIR_API_KEY=false` assim que nada mais depender da chave única.
 * Restrinja `CORS_ORIGINS` ao seu domínio. Se o dashboard usa servidor intermediário, o navegador nem chama a API: o CORS vale só para o site público.
 * Os anexos **não passam por antivírus** e o `mime_type` vem do cliente. Os arquivos são salvos com nome aleatório, fora de qualquer pasta pública, e só saem por `/arquivos/{id}/download` com login. Se for expô-los a mais gente, adicione varredura.
-* `DELETE /contatos/{id}` apaga dados pessoais de forma definitiva. Lembre de limpar também **backups** conforme sua política de LGPD.
+* `DELETE /contatos/{id}` apaga dados pessoais de forma definitiva e em cascata. A auditoria guarda apenas metadados mínimos da eliminação; mantenha política própria de retenção/expurgo também para **backups**.
 * Com mais de um servidor, `UPLOAD_DIR` precisa ser um volume compartilhado ou trocado por S3/similar (ajuste `app/files.py`).
 
-## 9. Próximos passos sugeridos
+## 9. Limitações operacionais conhecidas
 
-* Perfis de acesso (administrador x atendente) e checagem nas rotas de exclusão e de configuração.
-* Migrações com Alembic, se o esquema for evoluir.
-* Webhook/e-mail de aviso quando entra um lead novo.
-* Testes automatizados (`pytest` + `TestClient`) apontando para um banco de teste.
+* A agenda ainda é derivada da última interação; uma interação posterior sem `proximo_contato_em` substitui a referência anterior. Criar tabela própria de follow-ups é prioridade.
+* Convites/recuperação enviam e-mail via `BackgroundTasks`; não há outbox persistente, retry ou estado de entrega.
+* Upload valida extensão, tamanho e assinatura básica; não substitui antivírus/sandbox. Os arquivos ficam em `UPLOAD_DIR`, que precisa de volume persistente e backup.
+* O limitador de requisições é em memória por processo; para múltiplas instâncias, usar Redis ou rate limit do gateway.
+* `DATETIME` não tem fuso. Padronizar `UTC` ou `America/Sao_Paulo` entre banco, API e interface.
+* Algumas views de relatórios não recebem intervalo de datas; validar as métricas antes de usá-las para remuneração/decisões.
+* O sistema é de uma organização por instalação. Não compartilhar entre empresas sem `organization_id` e isolamento tenant-aware.
+
+A matriz RBAC, convite/ativação, recuperação de senha e trilha de auditoria já estão implementados no código, mas só entram em vigor após as migrações e testes no banco real.

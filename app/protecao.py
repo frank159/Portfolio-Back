@@ -45,7 +45,7 @@ async def captcha_valido(provedor: str, segredo: str, token: str, ip: str) -> bo
 
 def _regra(metodo: str, caminho: str, cfg) -> tuple[str, int, int] | None:
     """(nome do balde, limite, janela em segundos) ou None se a rota não é protegida aqui."""
-    if metodo == "POST" and caminho in ("/auth/login", "/auth/senha"):
+    if metodo == "POST" and caminho in ("/auth/login", "/auth/senha", "/auth/esqueci-senha", "/auth/ativar", "/auth/redefinir-senha"):
         return "login", cfg.rl_login_por_minuto, 60
     if caminho.startswith("/public/"):
         if metodo == "POST" and caminho == "/public/leads":

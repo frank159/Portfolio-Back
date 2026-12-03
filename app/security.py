@@ -2,8 +2,8 @@
 
 Como o painel se identifica:
   1. `Authorization: Bearer <jwt>`  → login individual (POST /auth/login). É o caminho normal.
-  2. `X-API-Key: <ADMIN_API_KEY>`   → chave única do sistema. Só vale com PERMITIR_API_KEY=true
-                                      (scripts e transição). Nesse modo o operador vem de X-Usuario-Id.
+  2. `X-API-Key: <ADMIN_API_KEY>`   → modo legado de integração, sem permissões administrativas.
+                                      O painel deve usar JWT individual; mantenha PERMITIR_API_KEY=false.
 """
 import secrets
 from dataclasses import dataclass
@@ -30,6 +30,7 @@ class Sessao:
     usuario_id: int | None = None
     nome: str | None = None
     email: str | None = None
+    papel: str = "atendente"
 
 
 def _igual(a: str, b: str) -> bool:
@@ -60,15 +61,17 @@ def autenticar(
             raise _nao_autorizado("Token inválido.")
         # Confere no banco a cada requisição: desativar o usuário ou trocar a senha derruba o token.
         u = uma(conn.execute(
-            text("SELECT id, nome, email, ativo, token_versao FROM usuarios WHERE id = :i"),
+            text("SELECT id, nome, email, ativo, token_versao, papel FROM usuarios WHERE id = :i"),
             {"i": usuario_id},
         ))
         if not u or not u["ativo"] or u["token_versao"] != dados["v"]:
             raise _nao_autorizado("Sessão encerrada. Entre novamente.")
-        return Sessao("jwt", u["id"], u["nome"], u["email"])
+        return Sessao("jwt", u["id"], u["nome"], u["email"], u["papel"])
 
     if x_api_key and cfg.permitir_api_key and _igual(x_api_key, cfg.admin_api_key):
-        return Sessao("api_key")
+        # Chave legada não é uma identidade humana e nunca herda privilégios administrativos.
+        # Como "integracao" não existe na matriz RBAC, não acessa endpoints privados de negócio.
+        return Sessao("api_key", papel="integracao")
 
     raise _nao_autorizado("Faça login para continuar.")
 
